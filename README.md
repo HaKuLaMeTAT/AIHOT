@@ -193,7 +193,7 @@ python3 tests/runtime-ops.test.py
 python3 tests/storage-guard.test.py
 ```
 
-这次脱敏源码版本已通过类型检查、网页构建、288 项后端测试（另 1 项跳过）、16 项网页测试及 21 项 Python 测试。Docker 集成检查仍保留在 GitHub 工作流中，信源数量按当前配置核对。
+这次脱敏源码版本已通过类型检查、网页构建、290 项后端测试（另 1 项跳过）、16 项网页测试及 26 项 Python 测试。Docker 集成检查仍保留在 GitHub 工作流中，信源数量按当前配置核对。
 
 ## 源码范围与许可
 

@@ -133,6 +133,40 @@ class RuntimeOperationsTest(unittest.TestCase):
             ops.check_runtime(self.root, self.root, self.root, state, 200000)
         self.assertEqual(set(state['alerts']), {'disk.free', 'backup.stale', 'monitor.size'})
 
+    def test_failed_scan_retries_hourly_and_clears_alert_after_success(self):
+        state = {'started_at': 360001, 'runtime_bytes': 1000}
+        with patch.object(ops.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 50 * ops.GIB})()), \
+             patch.object(ops.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, ['du'], stderr='temporary file disappeared')), \
+             patch('builtins.print'):
+            ops.check_runtime(self.root, self.root, self.root, state, 360001)
+        self.assertIn('temporary file disappeared', state['size_error_detail'])
+        self.assertEqual(state['runtime_bytes'], 1000)
+        with patch.object(ops.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 50 * ops.GIB})()), \
+             patch.object(ops.subprocess, 'run', return_value=subprocess.CompletedProcess(['du'], 0, '2048\t/data\n')) as scan, \
+             patch('builtins.print'):
+            ops.check_runtime(self.root, self.root, self.root, state, 363599)
+            scan.assert_not_called()
+            ops.check_runtime(self.root, self.root, self.root, state, 363600)
+            scan.assert_called_once()
+            self.assertEqual(state['runtime_bytes'], 2048 * 1024)
+            self.assertNotIn('size_error', state)
+            self.assertNotIn('size_error_detail', state)
+            self.assertNotIn('monitor.size', state['alerts'])
+            self.assertEqual(state['notices'][-1]['level'], 'recovered')
+            ops.check_runtime(self.root, self.root, self.root, state, 367200)
+            scan.assert_called_once()
+
+    def test_timed_out_scan_records_reason_and_preserves_free_space_checks(self):
+        state = {'started_at': 200000, 'runtime_bytes': 1000}
+        with patch.object(ops.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 19 * ops.GIB})()), \
+             patch.object(ops.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['du'], 120, stderr=b'scan timed out')), \
+             patch('builtins.print'):
+            ops.check_runtime(self.root, self.root, self.root, state, 200000)
+        self.assertIn('TimeoutExpired: scan timed out', state['size_error_detail'])
+        self.assertEqual(state['disk_free_bytes'], 19 * ops.GIB)
+        self.assertEqual(state['runtime_bytes'], 1000)
+        self.assertEqual(set(state['alerts']), {'disk.free', 'monitor.size'})
+
     def test_rotation_keeps_verified_copies_and_leaves_other_files(self):
         for i in range(10):
             (self.root / f'personal_hot-20250101-0000{i:02}.dump').write_bytes(b'valid')

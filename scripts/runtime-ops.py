@@ -160,15 +160,23 @@ def check_runtime(runtime, mount, operations, state, now):
     free = shutil.disk_usage(mount).free
     state['disk_free_bytes'], state['checked_at'] = free, now
     control_worker(state, free, operations, now)
-    # Walking the directory tree happens daily, while the hourly check uses filesystem counters.
-    if now - state.get('size_checked_at', 0) >= 86400:
+    # Successful scans are daily; a failed scan retries hourly without disabling filesystem counters.
+    last_size_check = state.get('size_checked_at', 0)
+    retry_size = state.get('size_error') and now // 3600 > last_size_check // 3600
+    if now - last_size_check >= 86400 or retry_size:
         state['size_checked_at'] = now
         try:
             result = subprocess.run(['du', '-sk', str(mount)], capture_output=True, text=True, check=True, timeout=120)
             state['runtime_bytes'] = int(result.stdout.split()[0]) * 1024
             state.pop('size_error', None)
-        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            state.pop('size_error_detail', None)
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
             state['size_error'] = '目录容量统计失败；D 盘剩余空间检查仍有效，请检查 news-capacity.service'
+            detail = getattr(error, 'stderr', None) or str(error)
+            if isinstance(detail, bytes):
+                detail = detail.decode('utf-8', errors='replace')
+            state['size_error_detail'] = f'{type(error).__name__}: {detail.strip()}'[:2000]
+            print(json.dumps({'event': 'runtime.size.failed', 'detail': state['size_error_detail']}, ensure_ascii=False), flush=True)
     findings = capacity_findings(free, state.get('runtime_bytes'))
     if state.get('size_error'):
         findings['monitor.size'] = {'level': 'warning', 'detail': state['size_error']}

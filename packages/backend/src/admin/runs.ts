@@ -84,6 +84,7 @@ const ARTICLE_STEPS = new Set([
   ...(["prefilter", "score", "understand", "summarize", "structure"] as const).flatMap((step) => CAPABILITIES[step].purposes),
   "analyze_article", "body_fallback", "x_article",
 ]);
+const GROUP_STEPS = new Set(["group_article", "group_review", "group_signal"]);
 
 /**
  * A receipt whose outcome is unknown is not re-sent by the request that lost it. Releasing it marks it
@@ -101,6 +102,12 @@ async function release(id: number, error: string, actor: string, note: string, b
     const [a] = await sql`UPDATE articles SET processing_state = 'new', processing_attempts = 0, processing_retry_at = NULL, processing_error = NULL
                           WHERE id = ${article} AND processing_state = 'failed' RETURNING id`;
     if (a) requeued = !!(await queueProcessing(article));
+  }
+  // Grouping can fail after analysis and publication have already succeeded. Resume only grouping.
+  if (GROUP_STEPS.has(before.purpose)) {
+    const articleId = /^article:([^@:#]+)/.exec(before.subject ?? "")?.[1];
+    const [a] = articleId ? await sql`SELECT id FROM articles WHERE id=${articleId}` : [];
+    if (a) requeued = !!(await enqueue(QUEUES.group, { articleId }, { singletonKey: `receipt:${id}` }));
   }
   if (before.purpose === "notification_urgent") {
     const articleId = /^urgent:([^:]+):/.exec(before.subject ?? "")?.[1];

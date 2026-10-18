@@ -148,6 +148,8 @@ node --env-file="$HOME/.config/news-runtime/env" scripts/migrate.ts
 
 备份与容量检查共用状态锁。两项任务同时触发时，备份最多等待 180 秒后继续；等待超时明确返回失败，不再跳过并报告成功。容量检查遇到正在执行的备份可跳过本轮，备份结束时会再次检查容量并更新状态。
 
+`news-capacity.timer` 每小时读取 D 盘实际可用空间，正常情况下每天最多扫描一次 `/mnt/newsruntime` 的目录大小（含数据库、备份和日志）；统计失败后每小时重试，成功后清除告警并恢复每日扫描。具体统计错误写入本地状态和容量检查日志，通知仍使用简短说明。D 盘剩余低于 20/10 GiB 分别预警/严重告警；个人数据超过 5/10 GiB 分别预警/严重告警。备份失败、最近备份文件丢失或超过 36 小时未成功也会告警。告警升级和恢复各记录一次，持续不变不重复推送；状态及最近 32 条变化保存在 D 盘 `data/operations/runtime-state.json`，日志受现有轮换限制。
+
 ```bash
 ./scripts/wsl-runtime.sh backup
 ./scripts/wsl-runtime.sh capacity
