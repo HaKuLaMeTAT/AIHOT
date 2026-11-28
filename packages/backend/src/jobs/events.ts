@@ -2,6 +2,7 @@
 import type { PgBoss } from "pg-boss";
 import { groupArticle } from "../events/group.ts";
 import { composeStoryDigest } from "../events/digest.ts";
+import { runJevShadow, type JevShadowJob } from "../events/jev-shadow.ts";
 import { BudgetExceededError, ReceiptBusyError } from "../providers/receipts.ts";
 import { settleNonEditorial } from "./content.ts";
 import { ensureQueue, enqueue, QUEUES } from "./queue.ts";
@@ -29,4 +30,15 @@ export async function registerEventJobs(boss: PgBoss) {
     if (!job) return;
     return composeStoryDigest(job.data.storyId, { afterCorrection: job.data.afterCorrection });
   });
+  if (process.env.JEV_SHADOW_ENABLED === "true") {
+    try {
+      await ensureQueue(QUEUES.jevShadow);
+      await boss.work<JevShadowJob>(QUEUES.jevShadow, { localConcurrency: 1, pollingIntervalSeconds: 5 }, async ([job]) => {
+        if (!job) return;
+        return runJevShadow(job.data);
+      });
+    } catch {
+      console.warn(JSON.stringify({ level: "warn", msg: "jev.shadow.worker.failed" }));
+    }
+  }
 }
