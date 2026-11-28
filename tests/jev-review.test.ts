@@ -54,8 +54,8 @@ if 'unknown-result' in text:
 elif 'provider-rejected' in text:
  print(json.dumps({'ok':False,'error':{'code':'provider_rejected','status':429}}))
 else:
- choice = 'UNRELATED' if 'unrelated' in text else 'SAME_STORY' if 'development' in text else 'INVALID' if 'invalid-relation' in text else 'SAME_OCCURRENCE'
- confidence = .88 if 'low-confidence' in text else .96
+ choice = 'UNRELATED' if 'unrelated' in text else 'SAME_STORY' if 'development' in text else 'ROUNDUP' if 'roundup' in text else 'INVALID' if 'invalid-relation' in text else 'SAME_OCCURRENCE'
+ confidence = .85 if 'at-boundary' in text else .84 if 'below-boundary' in text else .88 if 'low-confidence' in text else .96
  print(json.dumps({'ok':True,'response':{'model':body['model'],'answers':{'relation':{'type':'choice','choice':choice,'confidence':confidence,'probabilities':{choice:1}}},'usage':{'input_tokens':120,'output_tokens':10}}}))
 `);
 });
@@ -93,6 +93,25 @@ test("confident unrelated and development verdicts are authoritative without for
   assert.equal((await reviewReports(`negative:${tag()}`, report("unrelated"), report("release"), "group_review")).relation, "UNRELATED");
   assert.equal((await reviewReports(`story:${tag()}`, report("development"), report("release"), "group_story_review")).relation, "SAME_STORY");
   assert.equal(pairHits, hits);
+});
+
+test("only Jev story developments use the inclusive .85 threshold", async () => {
+  for (const [purpose, title, expectedService] of [
+    ["group_story_review", "development at-boundary", "jev"],
+    ["group_story_review", "development below-boundary", "deepseek"],
+    ["group_story_review", "low-confidence release", "deepseek"],
+    ["group_story_review", "low-confidence unrelated", "deepseek"],
+    ["group_story_review", "low-confidence roundup", "deepseek"],
+    ["group_review", "low-confidence development", "deepseek"],
+  ] as const) {
+    const subject = `threshold:${tag()}`;
+    const result = await reviewReports(subject, report(title), report("release"), purpose);
+    const [row] = await sql`SELECT service FROM receipts WHERE id=${result.receiptId}`;
+    assert.equal(row.service, expectedService, `${purpose}: ${title}`);
+    const [jev] = await sql`SELECT request FROM receipts WHERE subject=${subject} AND service='jev'`;
+    assert.equal(jev.request.context.minConfidence, .9);
+    assert.equal(jev.request.context.sameStoryMinConfidence, purpose === "group_story_review" ? .85 : undefined);
+  }
 });
 
 test("low confidence and invalid relation use the existing independent review with cached fallback", async () => {
@@ -192,9 +211,11 @@ test("story consolidation uses Jev as the second judge and retains both-judge ag
   const veto = await consolidate([a.storyId, b.storyId]);
   assert.equal(veto[0]?.merge, false);
   assert.equal(veto[0]?.second, "UNRELATED");
-  const c = await makeRoot(`development first ${tag()}`), d = await makeRoot(`development second ${tag()}`);
+  const c = await makeRoot(`development at-boundary first ${tag()}`), d = await makeRoot(`development at-boundary second ${tag()}`);
+  const hits = pairHits;
   const accept = await consolidate([c.storyId, d.storyId]);
   assert.equal(accept[0]?.merge, true);
+  assert.equal(pairHits, hits + 1, "only the initial judge calls the original provider");
   const [row] = await sql`SELECT merged_into FROM stories WHERE id=${accept[0]!.from}`;
   assert.equal(Number(row.merged_into), accept[0]!.into);
 });

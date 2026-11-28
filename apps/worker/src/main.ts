@@ -5,6 +5,7 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 import { registerContentJobs } from "@aihot/backend/jobs/content";
 import { registerSourceJobs } from "@aihot/backend/jobs/sources";
+import { JEV_REVIEW_MIN_CONFIDENCE, JEV_STORY_DEVELOPMENT_MIN_CONFIDENCE } from "@aihot/backend/events/review";
 import { registerEventJobs } from "@aihot/backend/jobs/events";
 import { registerNotifyJobs } from "@aihot/backend/jobs/notify";
 import { registerPublicationJobs } from "@aihot/backend/jobs/publication";
@@ -28,7 +29,12 @@ if (FEATURES.leaderboard) {
   if (!published) await boss.send("cron.leaderboard.round", {}, { singletonKey: "first-round" });
 }
 const heartbeat = startHeartbeat("worker");
-console.log(JSON.stringify({ level: "info", msg: "worker started", pid: process.pid }));
+console.log(JSON.stringify({
+  level: "info", msg: "worker started", pid: process.pid,
+  jevReview: process.env.JEV_GROUP_REVIEW_ENABLED === "true"
+    ? { minConfidence: JEV_REVIEW_MIN_CONFIDENCE, storyDevelopmentMinConfidence: JEV_STORY_DEVELOPMENT_MIN_CONFIDENCE }
+    : null,
+}));
 
 let stopping = false;
 const shutdown = async () => {

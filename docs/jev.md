@@ -8,11 +8,11 @@ Jev 通过当前用户的公共客户端调用。客户端独立安装在 `~/.lo
 
 按读者决定，启用 `JEV_GROUP_REVIEW_ENABLED=true`、停用 `JEV_SHADOW_ENABLED`。此时文章合并复核和故事合并的第二次复核优先调用 Jev；批量候选初判、帖子判断、评分、预筛和写作仍使用原流程。仅后续正常任务采用新路由，不强制重分历史材料。
 
-Jev 返回合法四分类且 confidence 不低于 0.90 时，直接采用该复核意见，包括 `UNRELATED` 和 `ROUNDUP` 的否决。低置信度、未知/失败、客户端不可用或预算不足时，由原 `groupReview` 模型独立复核。0.90 是观察期的保守保护值，尚未通过独立人工标注校准；不把 Jev confidence 当准确率，也不直接套用原模型的 0.75/0.8 采纳门槛。故事合并仍需初判和复核双方同意，并保留原有人工覆盖、事务锁与候选约束。
+Jev 返回合法四分类且 confidence 达到对应门槛时，直接采用该复核意见，包括 `UNRELATED` 和 `ROUNDUP` 的否决。低置信度、未知/失败、客户端不可用或预算不足时，由原 `groupReview` 模型独立复核。文章复核及故事复核的其他分类沿用 0.90，只有故事复核的 `SAME_STORY`（同一故事的后续进展）试用 0.85。两档门槛尚未通过独立人工标注校准；不把 Jev confidence 当准确率，也不直接套用原模型的 0.75/0.8 采纳门槛。故事合并仍需初判和复核双方同意，并保留原有人工覆盖、事务锁与候选约束。
 
 正式调用记录为 `jev_group_review` / `jev_group_story_review`，与旁路回执分开，并保存实际发给 Jev 的公开报道摘要输入和采纳门槛。成功/不确定的原始响应按稳定身份复用；回退不释放 Jev 未知回执、不清除预算，也不切换 project 或请求 ID 重买未知请求。原模型回退同样经过自己的回执与预算。
 
-两个开关都为 true 时正式复核优先，停止新增旁路采样，已排队旁路任务返回 disabled，防止每次复核再买一份旁路答案。观察可运行 `node --env-file=/path/to/private/env scripts/jev-shadow.ts`：同时显示正式开关、正式回执的状态和可采纳数，以及历史旁路一致率。可采纳数表示成功答案满足门槛，不等于数据库已完成合并的数量；worker 的 `jev.review.accepted` / `jev.review.fallback` 日志分别记录采纳与回退。没有实际费用回执时不报告节省金额。
+两个开关都为 true 时正式复核优先，停止新增旁路采样，已排队旁路任务返回 disabled，防止每次复核再买一份旁路答案。观察可运行 `node --env-file=/path/to/private/env scripts/jev-shadow.ts`：同时显示正式开关、正式回执的状态和可采纳数，以及历史旁路一致率。可采纳数按回执创建时记录的门槛统计，表示成功答案满足门槛，不等于数据库已完成合并的数量；worker 的 `jev.review.accepted` / `jev.review.fallback` 日志分别记录采纳与回退。没有实际费用回执时不报告节省金额。
 
 回退：设置 `JEV_GROUP_REVIEW_ENABLED=false` 并重新载入 worker，后续全部使用原复核模型；如需要恢复对照，再设置 `JEV_SHADOW_ENABLED=true`。`jev disable` 会停止公共客户端向外发送新请求，正式路由随后回退原模型。两种方式都不重分已存在的事件。
 
