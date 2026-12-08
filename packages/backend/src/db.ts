@@ -51,3 +51,13 @@ export function one<T>(rows: readonly T[]): T {
   if (row === undefined) throw new Error("expected one row");
   return row;
 }
+
+/** Each bounded statement commits separately, releasing locks between batches. */
+export async function inBatches(size: number, run: (limit: number) => PromiseLike<{ count: number }>): Promise<number> {
+  let total = 0;
+  for (;;) {
+    const { count } = await run(size);
+    total += count;
+    if (count < size) return total;
+  }
+}

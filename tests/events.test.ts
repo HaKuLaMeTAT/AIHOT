@@ -109,6 +109,38 @@ test("personal digest switch preserves grouped reports without calling a model",
   } finally { delete process.env.STORY_DIGEST_ENABLED; }
 });
 
+test("grouping rolls back with receipt completion and retries the saved answer", async () => {
+  hold = gate();
+  hold.open();
+  const id = await report("atomic-receipt", FACT_TITLE, "独立的事务回滚测试摘要");
+  // Fail at transaction commit, after both membership and receipt updates have run.
+  await sql.unsafe(`CREATE FUNCTION test_group_receipt_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.subject = 'article:${id}' AND NEW.status = 'completed' THEN
+        RAISE EXCEPTION 'injected grouping commit failure';
+      END IF;
+      RETURN NEW;
+    END $$`);
+  await sql.unsafe(`CREATE CONSTRAINT TRIGGER test_group_receipt_failure AFTER UPDATE ON receipts
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_group_receipt_failure()`);
+  try {
+    await assert.rejects(groupArticle(id), /injected grouping commit failure/);
+    assert.equal((await sql`SELECT 1 FROM fact_articles WHERE article_id = ${id}`).length, 0);
+    assert.equal((await sql`SELECT 1 FROM grouping_decisions WHERE article_id = ${id}`).length, 0);
+    assert.equal((await sql`SELECT grouped_at FROM articles WHERE id = ${id}`)[0].grouped_at, null);
+    const receipts = await sql`SELECT status FROM receipts WHERE subject = ${`article:${id}`}`;
+    assert.ok(receipts.length > 0);
+    assert.ok(receipts.every(r => r.status === "received"));
+  } finally {
+    await sql.unsafe("DROP TRIGGER test_group_receipt_failure ON receipts");
+    await sql.unsafe("DROP FUNCTION test_group_receipt_failure()");
+  }
+  const hits = provider.hits();
+  assert.equal((await groupArticle(id)).verdict, "same-fact");
+  assert.equal(provider.hits(), hits, "retry reuses the paid answer");
+  assert.ok((await sql`SELECT status FROM receipts WHERE subject = ${`article:${id}`}`).every(r => r.status === "completed"));
+});
+
 test("a report joins the fact the model names, and a revision keeps that membership without asking again", async () => {
   hold = gate();
   hold.open();

@@ -6,7 +6,7 @@
 // 4. A request whose outcome is unknown (timeout after sending, crash mid-flight) is not re-sent by the
 //    caller. ops.recover releases it once after 30 minutes (admin/runs.ts), so a lost answer costs at
 //    most one repeat; after that it waits for the admin.
-import { sql, type Db } from "../db.ts";
+import { inBatches, sql, type Db } from "../db.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { modelChannelFor, splitModelBudget, type ModelChannel } from "./model-channels.ts";
 
@@ -227,4 +227,23 @@ export async function completeReceipt(db: Db, receiptId: number): Promise<void> 
 /** Marks a received response that could not be used (e.g. unparsable) so a fresh attempt can be made. */
 export async function rejectReceivedResponse(receiptId: number, reason: string): Promise<void> {
   await sql`UPDATE receipts SET status = 'failed', error = ${reason.slice(0, 2000)}, updated_at = now() WHERE id = ${receiptId}`;
+}
+
+/** Keep reusable answers and billing evidence; only completed chat envelopes lose bulky traces.
+ * Jev and collection payloads have different replay contracts and remain intact. */
+export function pruneCompletedReceiptResponses(before: Date): Promise<number> {
+  return inBatches(1000, limit => sql`
+    UPDATE receipts SET response = jsonb_build_object(
+      'choices', jsonb_build_array(jsonb_build_object(
+        'message', jsonb_build_object('content', response #> '{choices,0,message,content}'),
+        'finish_reason', response #> '{choices,0,finish_reason}')),
+      'usage', response -> 'usage', '_slimmed', true)
+    WHERE id IN (SELECT id FROM receipts
+      WHERE status = 'completed' AND greatest(coalesce(completed_at, created_at), updated_at) < ${before}
+        AND service IN ('codex', 'llm', 'deepseek', 'zhipu', 'dashscope', 'mimo')
+        AND origin = 'live' AND NOT starts_with(purpose, 'eval_') AND purpose <> 'embedding'
+        AND jsonb_typeof(response -> 'choices') = 'array'
+        AND jsonb_typeof(response #> '{choices,0,message,content}') = 'string'
+        AND NOT (response @> '{"_slimmed":true}'::jsonb)
+      LIMIT ${limit} FOR UPDATE SKIP LOCKED)`);
 }

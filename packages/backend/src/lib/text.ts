@@ -8,13 +8,96 @@ export function truncate(s: string, max: number, ellipsis = "…"): string {
   return chars.slice(0, Math.max(0, max - ellipsis.length)).join("").trimEnd() + ellipsis;
 }
 
+/**
+ * Removes element markup while keeping `>` inside quoted attribute values: a link
+ * title such as `title="Platforms > Xbox"` must not end the tag there and leak the
+ * rest of it into the text.
+ * This follows the small part of the HTML tokenizer needed here: an equals sign
+ * starts a quoted value only after an attribute name. A comment ends at its own
+ * close (`-->` or `--!>`), so a tag inside it does not cut it short; an unfinished
+ * comment, a doctype and `< a>` keep the old first-`>` behavior because they are
+ * not element tags here.
+ */
+export function stripTagMarkup(html: string, replacement = " "): string {
+  let out = "";
+  let at = 0;
+  // Once a comment finds no close, no later one can: the rest of the page is part of what was searched.
+  let closeAhead = true;
+  while (at < html.length) {
+    const start = html.indexOf("<", at);
+    if (start < 0) return out + html.slice(at);
+    out += html.slice(at, start);
+
+    const firstEnd = html.indexOf(">", start + 1);
+    if (firstEnd < 0) return out + html.slice(start);
+    let end = firstEnd;
+    // A comment ends at its own close: a tag it carries has a `>` before the `--`, and stopping there leaves the tail as text.
+    if (closeAhead && html.startsWith("<!--", start)) {
+      // `<!-->` and `<!--->` are empty comments that close at once, so `-->` counts from inside the opener and
+      // `--!>` only after it. One scan stops at the first close: a page of many comments stays linear.
+      const closer = /--!?>/g;
+      closer.lastIndex = start + 2;
+      let close = closer.exec(html);
+      while (close && close[0] === "--!>" && close.index < start + 4) {
+        closer.lastIndex = close.index + 1;
+        close = closer.exec(html);
+      }
+      if (close) end = close.index + close[0].length - 1;
+      else closeAhead = false;
+    }
+    // Only element attributes need quote handling; other markup keeps its existing behavior.
+    if (/^<\/?[a-z]/i.test(html.slice(start, start + 3))) {
+      let quote = "";
+      let tagName = true;
+      let attributeName = false;
+      let value: "none" | "start" | "unquoted" = "none";
+      let i = start + 1;
+      for (; i < html.length; i += 1) {
+        const char = html[i]!;
+        if (quote) {
+          if (char === quote) quote = "";
+        } else if (char === ">") {
+          end = i;
+          break;
+        } else if (value === "unquoted") {
+          if (/[\t\n\f\r ]/.test(char)) value = "none";
+        } else if (value === "start") {
+          if (/[\t\n\f\r ]/.test(char)) continue;
+          value = "none";
+          if (char === '"' || char === "'") quote = char;
+          else value = "unquoted";
+        } else if (tagName) {
+          if (/[\t\n\f\r ]/.test(char)) tagName = false;
+          else if (char === "/") continue;
+          else if (char === "=") {
+            tagName = false;
+            attributeName = true;
+          }
+        } else if (char === "=") {
+          if (attributeName) {
+            attributeName = false;
+            value = "start";
+          } else {
+            // A bare `=` is an attribute name in malformed HTML, not a value prefix.
+            attributeName = true;
+          }
+        } else if (!/[\t\n\f\r ]/.test(char)) {
+          attributeName = true;
+        }
+      }
+      // An unfinished quoted tag consumes the rest of the document in the browser tokenizer.
+      if (i === html.length) return out + replacement;
+    }
+    // Preserve the old result for the empty `<>` construct, which the old regex did not match.
+    out += end === start + 1 ? "<>" : replacement;
+    at = end + 1;
+  }
+  return out;
+}
+
 export function stripTags(html: string): string {
   return collapseWhitespace(
-    html
-      .replace(/<(script|style|noscript)[\s\S]*?<\/\1>/gi, " ")
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<\/(p|div|li|h[1-6]|blockquote|pre|tr)>/gi, "\n")
-      .replace(/<[^>]+>/g, " ")
+    stripTagMarkup(html.replace(/<(script|style|noscript)[\s\S]*?<\/\1>/gi, " "))
       .replace(/&nbsp;/g, " ")
       .replace(/&amp;/g, "&")
       .replace(/&lt;/g, "<")

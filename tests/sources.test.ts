@@ -14,8 +14,11 @@ import { fetchRss } from "@aihot/backend/sources/rss";
 import { fetchJsonList } from "@aihot/backend/sources/json-list";
 import { noiseFiltered } from "@aihot/backend/sources/collect";
 import { unsupportedConfig } from "@aihot/backend/sources/config-keys";
+import { extractFromUrl } from "@aihot/backend/content/extract";
 
 const source = (config: Record<string, unknown>) => ({ id: "test-list", config }) as never;
+
+
 
 // mimo.xiaomi.com as served on 2026-09-28, cut down: rows that navigate by script, the runtime's chunk
 // map, the route table naming the homepage's chunks, and the chunk with the Blog list among the menu,
@@ -76,6 +79,16 @@ await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve
 const site = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 config.allowPrivateNetworkFetch = true;
 after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+test("an unreadable page without a Jina key returns no body", async () => {
+  const key = process.env.JINA_API_KEY;
+  delete process.env.JINA_API_KEY;
+  try {
+    assert.equal(await extractFromUrl(`${site}/ld-post`, { allowJina: true, subject: "test:unreadable" }), null);
+  } finally {
+    if (key !== undefined) process.env.JINA_API_KEY = key;
+  }
+});
 
 test("Jina card links become posts with their own titles", () => {
   const md = [

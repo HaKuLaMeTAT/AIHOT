@@ -1,4 +1,5 @@
 // RSS 2.0 / Atom / RDF feeds.
+import * as cheerio from "cheerio";
 import { XMLParser } from "fast-xml-parser";
 import { guardedFetch } from "../lib/http-fetch.ts";
 import { collapseWhitespace, stripTags } from "../lib/text.ts";
@@ -83,6 +84,38 @@ const TEASER_MARKS = [
   /\[\s*(?:…|\.\.\.)\s*\]\s*$/,
 ];
 
+/**
+ * The closing notice a publishing platform appends to the copy it ships: "The post <title> appeared first on
+ * <site>.". It names the platform, repeats the entry's own headline, and ends the feed's text, so it is not kept as
+ * article text. Only that sentence at the very end goes: the headline must be the entry's, and the site name is a plain
+ * name up to the final full stop, with no quote, comma, colon, bracket, question or exclamation mark, and no full stop
+ * ending a sentence (a dot inside a domain is part of the name). A story that mentions the phrase, quotes it, or says
+ * more after it keeps its words; a site name of another shape keeps its notice, which only costs a sentence of text.
+ */
+function closingNotice(title: string): RegExp {
+  const headline = title.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
+  return new RegExp(`\\s*\\bThe (?:post|article)\\s+${headline}\\s+appeared first on\\s+(?:[^"“”'‘’,;:!?()[\\]\\\\.]|\\.(?!\\s)){1,80}?\\.\\s*$`);
+}
+
+function withoutNotice(text: string, notice: RegExp): string {
+  return collapseWhitespace(text.replace(notice, ""));
+}
+
+const MEDIA = "img, picture, video, audio, iframe, svg";
+
+/** The notice as its own last block: dropped whole, so no half sentence or dangling link is left behind. A last block
+ * that also carries the story's own words or media is kept, and only the text drops the notice. */
+function withoutNoticeBlock(html: string, notice: RegExp): string {
+  const $ = cheerio.load(html, null, false);
+  const blocks = $.root().children().toArray().filter((el) => el.type === "tag");
+  if (blocks.length < 2) return html;
+  const last = $(blocks[blocks.length - 1]!);
+  if (!notice.test(last.text()) || withoutNotice(last.text(), notice) || last.is(MEDIA) || last.find(MEDIA).length) return html;
+  last.remove();
+  const kept = $.html();
+  return kept.trim() ? kept : html;
+}
+
 export function isTeaser(text: string): boolean {
   const t = text.trim();
   return t.length < TEASER_BELOW && TEASER_MARKS.some((m) => m.test(t));
@@ -92,12 +125,17 @@ export function isTeaser(text: string): boolean {
  * The body and excerpt of a feed entry: its text when it is the article, else no body (a summary, or
  * a teaser that stands in as the excerpt when the entry has none).
  */
-function feedText(bodyHtml: string | null, summaryHtml: string, source: SourceRow): Pick<Candidate, "excerpt" | "bodyHtml" | "bodyText" | "bodyStatus"> {
-  const bodyText = bodyHtml ? stripTags(bodyHtml) : null;
-  const teaser = !!bodyText && source.participation_mode === "editorial" && isTeaser(bodyText);
-  const excerpt = summaryHtml ? collapseWhitespace(stripTags(summaryHtml)).slice(0, 2000) : teaser ? collapseWhitespace(bodyText!) : null;
+function feedText(title: string, bodyHtml: string | null, summaryHtml: string, source: SourceRow): Pick<Candidate, "excerpt" | "bodyHtml" | "bodyText" | "bodyStatus"> {
+  const rawText = bodyHtml ? stripTags(bodyHtml) : null;
+  // Judge the feed as shipped before removing its teaser marker.
+  const teaser = !!rawText && source.participation_mode === "editorial" && isTeaser(rawText);
+  const notice = closingNotice(title);
+  const html = bodyHtml ? withoutNoticeBlock(bodyHtml, notice) : null;
+  const bodyText = rawText === null ? null : html !== bodyHtml ? stripTags(html!) : withoutNotice(rawText, notice);
+  const summary = summaryHtml ? withoutNotice(stripTags(summaryHtml), notice) : null;
+  const excerpt = summary ? summary.slice(0, 2000) : teaser ? bodyText || null : null;
   return bodyText && bodyText.length > 280 && !teaser
-    ? { excerpt, bodyHtml, bodyText, bodyStatus: "ok" }
+    ? { excerpt, bodyHtml: html, bodyText, bodyStatus: "ok" }
     : { excerpt, bodyHtml: null, bodyText: null, bodyStatus: "pending" };
 }
 
@@ -171,7 +209,7 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
         title,
         author: text(it["dc:creator"]) || text(it.author) || null,
         publishedAt: parseDate(text(it.pubDate) || text(it["dc:date"]) || text(it.published)),
-        ...feedText(bodyHtml, description, source),
+        ...feedText(title, bodyHtml, description, source),
         media: media.slice(0, 6),
         categories: arr(it.category).map((c) => text(c)).filter(Boolean),
         raw: { guid: text(it.guid) || null },
@@ -197,7 +235,7 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
         author: text(arr(e.author)[0]?.name) || null,
         publishedAt: parseDate(text(e.published) || text(e.updated)),
         sourceUpdatedAt: parseDate(text(e.updated)),
-        ...feedText(bodyHtml, summary, source),
+        ...feedText(title, bodyHtml, summary, source),
         media: content ? imagesFrom(content, link) : [],
         categories: arr(e.category).map((c: any) => c?.["@term"] ?? text(c)).filter(Boolean),
         raw: { id: text(e.id) || null },

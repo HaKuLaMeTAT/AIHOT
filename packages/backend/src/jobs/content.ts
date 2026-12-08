@@ -12,7 +12,7 @@ import { isHistorical } from "../content/materials.ts";
 import { publishArticle } from "../publication/publish.ts";
 import { BudgetExceededError, ProviderRejectedError, ReceiptBusyError, ReceiptUnknownError } from "../providers/receipts.ts";
 import { ModelOutputError } from "../providers/llm.ts";
-import { ensureQueue, enqueue, QUEUES, shutdownSignal } from "./queue.ts";
+import { logJobFailure, work, ensureQueue, enqueue, QUEUES, shutdownSignal } from "./queue.ts";
 
 /** Minutes to wait after the n-th failed attempt; one more failure after the last ends in "failed". */
 const RETRY_MINUTES = [5, 10, 20, 40, 60, 120, 240, 360];
@@ -136,7 +136,7 @@ export async function processArticle(articleId: string, opts: { attemptTag?: str
 }
 
 /** Waits and retries for passing trouble; marks "failed" for refusals and exhausted retries. */
-async function afterFailure(articleId: string, error: unknown): Promise<{ state: string; retryAt?: Date }> {
+async function afterFailure(articleId: string, error: unknown, job: string, started: number): Promise<{ state: string; retryAt?: Date }> {
   // Let pg-boss retry this job after restart, reusing settled receipts. A deploy is not an article
   // failure and must neither consume processing_attempts nor turn an incomplete chain terminal.
   if (error instanceof AnalysisInterruptedError || shutdownSignal.signal.aborted) throw error;
@@ -148,6 +148,7 @@ async function afterFailure(articleId: string, error: unknown): Promise<{ state:
     await sql`UPDATE articles SET processing_state = 'new', processing_error = ${message}, processing_retry_at = ${retryAt}, processing_queued_at = NULL WHERE id = ${articleId}`;
     return { state: "waiting", retryAt };
   }
+  logJobFailure(job, error, started);
   const [a] = await sql<{ processing_attempts: number }[]>`SELECT processing_attempts FROM articles WHERE id = ${articleId}`;
   const attempts = (a?.processing_attempts ?? 0) + 1;
   const refused = error instanceof ProviderRejectedError && !error.retryable;
@@ -174,15 +175,16 @@ export async function registerContentJobs(boss: PgBoss, concurrency = Number(pro
       await queueProcessing(job.data.articleId, { step: "analyze", attemptTag: job.data.attemptTag });
       await boss.cancel(QUEUES.analyze, job.id);
     }
-    await boss.work<{ articleId: string; attemptTag?: string }>(QUEUES.analyze, { localConcurrency: 1, pollingIntervalSeconds: 2 }, async ([job]) => {
+    await work<{ articleId: string; attemptTag?: string }>(boss, QUEUES.analyze, { localConcurrency: 1, pollingIntervalSeconds: 2 }, async ([job]) => {
       if (job) await queueProcessing(job.data.articleId, { step: "analyze", attemptTag: job.data.attemptTag });
     });
   }
   for (const queue of split ? [QUEUES.analyzeAi, QUEUES.analyzeStock] : [QUEUES.analyze]) {
     await ensureQueue(queue);
-    await boss.work<{ articleId: string; attemptTag?: string }>(queue, { localConcurrency: split ? 1 : concurrency, pollingIntervalSeconds: 2 }, async ([job]) => {
+    await work<{ articleId: string; attemptTag?: string }>(boss, queue, { localConcurrency: split ? 1 : concurrency, pollingIntervalSeconds: 2 }, async ([job]) => {
       if (!job) return;
       const { articleId, attemptTag } = job.data;
+      const started = performance.now();
       try {
         const result = await processArticle(articleId, { attemptTag });
         if (result.state !== "unknown-receipt") {
@@ -190,7 +192,7 @@ export async function registerContentJobs(boss: PgBoss, concurrency = Number(pro
         }
         return result;
       } catch (error) {
-        return afterFailure(articleId, error);
+        return afterFailure(articleId, error, queue, started);
       }
     });
   }
@@ -202,14 +204,16 @@ export async function registerContentJobs(boss: PgBoss, concurrency = Number(pro
  */
 export async function registerExtractionJobs(boss: PgBoss) {
   await ensureQueue(QUEUES.extractBody);
-  await boss.work<{ articleId: string }>(QUEUES.extractBody, { localConcurrency: Number(process.env.EXTRACT_BODY_CONCURRENCY || 4), pollingIntervalSeconds: 2 }, async ([job]) => {
+  await work<{ articleId: string }>(boss, QUEUES.extractBody, { localConcurrency: Number(process.env.EXTRACT_BODY_CONCURRENCY || 4), pollingIntervalSeconds: 2 }, async ([job]) => {
     if (!job) return;
     const { articleId } = job.data;
+    const started = performance.now();
     try {
       const state = await extractArticleBody(articleId);
       await queueProcessing(articleId, { step: "analyze" });
       return { state };
     } catch (error) {
+      logJobFailure(QUEUES.extractBody, error, started);
       const message = String(error instanceof Error ? error.message : error).slice(0, 500);
       const [a] = await sql<{ processing_attempts: number }[]>`
         UPDATE articles SET processing_attempts = processing_attempts + 1, processing_error = ${`extract: ${message}`},

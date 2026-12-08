@@ -2,7 +2,9 @@
 import { readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { config } from "../config.ts";
-import { sql } from "../db.ts";
+import { inBatches, sql } from "../db.ts";
+import { pruneCompletedReceiptResponses } from "../providers/receipts.ts";
+import { compactSentDeliveryPayloads } from "../notify/deliver.ts";
 import { STOCK } from "@aihot/industry/stock";
 import { addDays, beijingDate } from "@aihot/contracts/time";
 
@@ -37,13 +39,17 @@ export async function dailyRetention(now = new Date()) {
   await sql`DELETE FROM stock_market_boards WHERE day < ${addDays(today,-STOCK.eventRetentionDays)}`;
   const leases = await sql`DELETE FROM delivery_leases WHERE expires_at < ${now}`;
   // Scheduled-task history: 30 days (failures 90) is enough for the runs view.
-  const runs = await sql`DELETE FROM job_runs WHERE started_at < ${new Date(now.getTime() - 30 * 86400_000)} AND (status IS DISTINCT FROM 'failed' OR started_at < ${new Date(now.getTime() - 90 * 86400_000)})`;
+  const runs = await inBatches(1000, limit => sql`DELETE FROM job_runs WHERE id IN (
+    SELECT id FROM job_runs WHERE status <> 'running' AND started_at < ${new Date(now.getTime() - 30 * 86400_000)}
+      AND (status <> 'failed' OR started_at < ${new Date(now.getTime() - 90 * 86400_000)}) LIMIT ${limit} FOR UPDATE SKIP LOCKED)`);
   // Raw files with a bounded life.
   const files = await sql<{ key: string }[]>`DELETE FROM stored_files WHERE expires_at < ${now} RETURNING key`;
   for (const f of files) await unlink(path.join(config.dataDir, f.key)).catch(() => {});
   const monthMs = 30 * 86400_000;
   const prunedCache = (await pruneCache(path.join(config.dataDir, "imgcache"), monthMs, now.getTime())) + (await pruneCache(path.join(config.dataDir, "ogcache"), monthMs, now.getTime()));
-  return { deletedLeases: leases.count, deletedJobRuns: runs.count, deletedFiles: files.length, prunedCache, retiredBodies };
+  const prunedReceiptPayloads = await pruneCompletedReceiptResponses(new Date(now.getTime() - monthMs));
+  const compactedDeliveryPayloads = await compactSentDeliveryPayloads(new Date(now.getTime() - 60 * 86400_000));
+  return { deletedLeases: leases.count, deletedJobRuns: runs, deletedFiles: files.length, prunedCache, retiredBodies, prunedReceiptPayloads, compactedDeliveryPayloads };
 }
 
 /** Retire payloads, never identities or paid receipts. Small batches avoid a long vacuum/lock burst. */

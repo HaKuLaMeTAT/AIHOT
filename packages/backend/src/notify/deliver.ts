@@ -4,7 +4,7 @@
 // back-filled. FEISHU_CONTENT_PUSH_ENABLED is the safety valve: off, deliveries are recorded as
 // skipped and nothing leaves the process.
 import { config, credential } from "../config.ts";
-import { sql } from "../db.ts";
+import { inBatches, sql } from "../db.ts";
 import { postWebhook } from "./feishu.ts";
 import { sendWechat, templateReady, type WechatMessage } from "./wechat.ts";
 import { recordWechatSend } from "./wechat-callback.ts";
@@ -149,4 +149,15 @@ export async function markStaleDeliveries(): Promise<{ unknown: number; failed: 
   const failed = await sql`UPDATE deliveries SET status = 'failed', response = coalesce(response, '发送前进程中断，没有发出'), updated_at = now()
                            WHERE status = 'pending' AND updated_at < ${cutoff}`;
   return { unknown: unknown.count, failed: failed.count };
+}
+
+/** Keep retryable messages and unconfirmed WeChat sends intact; identities and callbacks never go. */
+export function compactSentDeliveryPayloads(before: Date): Promise<number> {
+  return inBatches(1000, limit => sql`
+    UPDATE deliveries SET payload = '{"_archived":true}'::jsonb WHERE id IN (
+      SELECT d.id FROM deliveries d JOIN notify_targets t ON t.key = d.target_key
+      WHERE d.status IN ('sent', 'skipped') AND greatest(coalesce(d.sent_at, d.updated_at), d.updated_at) < ${before}
+        AND (t.kind <> 'wechat_template' OR d.status = 'skipped' OR d.wechat_delivery_status = 'success')
+        AND d.payload IS NOT NULL AND NOT (d.payload @> '{"_archived":true}'::jsonb)
+      LIMIT ${limit} FOR UPDATE OF d SKIP LOCKED)`);
 }
