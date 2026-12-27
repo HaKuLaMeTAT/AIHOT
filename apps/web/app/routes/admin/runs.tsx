@@ -39,6 +39,7 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
   const r = refresh.data ?? loaderData;
   const { run, pending } = useAdminAction();
   const [receipt, setReceipt] = useState<Row | null>(null);
+  const [abandon, setAbandon] = useState<Row | null>(null);
   const [billed, setBilled] = useState("false");
   const [delivery, setDelivery] = useState<Row | null>(null);
   const [outcome, setOutcome] = useState<"sent" | "drop" | "resend">("sent");
@@ -135,7 +136,10 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
               { key: "w", label: "服务", render: (x) => <span className="whitespace-nowrap">{x.service}{x.model ? ` · ${x.model}` : ""}</span> },
               { key: "p", label: "用途", render: (x) => (x.subject && /^[\w-]{10,}$/.test(x.subject) && x.purpose.includes("analy") ? <Link className="text-accent" to={`/admin/content/${x.subject}`}>{x.purpose}</Link> : x.purpose) },
               { key: "e", label: "错误", render: (x) => <span className="line-clamp-2 text-[12px] text-ink-3" title={x.error ?? ""}>{x.error}</span> },
-              { key: "a", label: "", render: (x) => (x.status === "unknown" ? <Button size="sm" onClick={() => setReceipt(x)}>核对</Button> : null) },
+              { key: "a", label: "", render: (x) => (x.status === "unknown" ? <div className="flex gap-2">
+                <Button size="sm" onClick={() => setReceipt(x)}>核对</Button>
+                <Button size="sm" onClick={() => setAbandon(x)}>人工放弃</Button>
+              </div> : null) },
             ]}
           />
         </Card>
@@ -273,9 +277,18 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
       )}
 
       <ReasonDialog
+        open={!!abandon}
+        title={`放弃回执 #${abandon?.id ?? ""}`}
+        description={`${abandon?.service} / ${abandon?.purpose} · ${abandon?.subject ?? ""}。放弃后停止重试和提醒，保留计费未知记录。因这张回执失败的文章将跳过处理。此操作无法撤销。`}
+        confirmLabel="确认放弃"
+        busy={pending === "abandon"}
+        onClose={() => setAbandon(null)}
+        onSubmit={async (note) => (await run("POST", `/api/admin/receipts/${abandon!.id}/abandon`, { version: abandon!.version, note }, { label: "abandon", success: "已放弃回执" })) !== null}
+      />
+      <ReasonDialog
         open={!!receipt}
         title={`核对回执 #${receipt?.id ?? ""}`}
-        description="结果未知的请求不会自动重发。先到供应商控制台确认这次请求有没有计费，再放行：放行后下一次处理会重新发起调用。"
+        description="先到供应商控制台确认这次请求有没有计费，再放行：放行后下一次处理会重新发起调用。"
         confirmLabel="记录并放行"
         busy={pending === "release"}
         onClose={() => setReceipt(null)}

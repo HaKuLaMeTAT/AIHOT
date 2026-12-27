@@ -73,6 +73,8 @@ test("waiting legacy work migrates by source into two single-concurrency queues"
     assert.equal((await sql`SELECT 1 FROM pgboss.job WHERE name=${QUEUES.analyze} AND state='created' AND data->>'articleId' IN ${sql(ids)}`).length, 0);
   } finally {
     await sql`DELETE FROM pgboss.job WHERE data->>'articleId' IN ${sql(ids)}`;
+    await sql`DELETE FROM articles WHERE id IN ${sql(ids)}`;
+    await sql`DELETE FROM sources WHERE id IN ${sql([aiSource, stockSource])}`;
     if (previous === undefined) delete process.env.ANALYZE_CHANNELS_ENABLED; else process.env.ANALYZE_CHANNELS_ENABLED = previous;
   }
 });

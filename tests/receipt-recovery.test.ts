@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { autoReleaseUnknownReceipts, releaseReceipt } from "@aihot/backend/admin/runs";
+import { abandonReceipt, autoReleaseUnknownReceipts, releaseReceipt } from "@aihot/backend/admin/runs";
 import { paidRequest } from "@aihot/backend/providers/receipts";
 import { QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 after(async()=>{await stopBoss();await closeDb();});
@@ -90,4 +90,30 @@ test("automatic release requeues an exhausted grouping review once without reana
  assert.deepEqual(await sql`SELECT id,name FROM pgboss.job WHERE data->>'articleId'=${articleId}`,jobs);
  assert.equal((await sql`SELECT processing_state FROM articles WHERE id=${articleId}`)[0].processing_state,'analyzed');
  assert.equal((await sql`SELECT count(*)::int AS n FROM receipt_attempts WHERE receipt_id=${r.id}`)[0].n,1);
+});
+
+test("abandonment preserves the unknown charge and prevents recovery and duplicate calls", async () => {
+  const source = `abandon-${tag()}`;
+  await sql`INSERT INTO sources(id,name,kind) VALUES(${source},'local recovery','rss')`;
+  const { articleId } = await upsertMaterial({ sourceId: source, url: `https://example.com/${tag()}`, title: "历史文章", via: "fetch" });
+  const request = { service: "local-recovery", purpose: "prefilter_article", subject: `article:${articleId}@1`, identity: { articleId } };
+  let calls = 0;
+  const send = async () => { calls++; throw new Error("lost after sending"); };
+  await assert.rejects(paidRequest(request, send));
+  const [row] = await sql`SELECT id, updated_at::text AS version FROM receipts WHERE subject = ${request.subject}`;
+  const id = row!.id;
+  await sql`UPDATE articles SET processing_state='failed', processing_error=${`receipt ${id} outcome unknown`} WHERE id=${articleId}`;
+  const input = { note: "stale item", version: row!.version };
+  await assert.rejects(abandonReceipt(id, { ...input, version: "stale" }, "test"));
+  await assert.rejects(abandonReceipt(id, { ...input, note: " " }, "test"));
+  assert.equal((await abandonReceipt(id, input, "test")).skipped, true);
+  await assert.rejects(abandonReceipt(id, input, "test"));
+  await assert.rejects(releaseReceipt(id, { billed: false, note: "retry" }, "test"));
+  await autoReleaseUnknownReceipts(Date.now() + 3600_000);
+  await assert.rejects(paidRequest(request, send));
+  assert.equal(calls, 1);
+  const [check] = await sql`SELECT r.status, a.status AS attempt, ar.processing_state, l.reason
+    FROM receipts r JOIN receipt_attempts a ON a.receipt_id=r.id JOIN articles ar ON ar.id=${articleId}
+    JOIN audit_log l ON l.subject=${`receipt:${id}`} AND l.action='receipt.abandon' WHERE r.id=${id}`;
+  assert.deepEqual({ ...check }, { status: "unknown", attempt: "unknown", processing_state: "skipped", reason: input.note });
 });

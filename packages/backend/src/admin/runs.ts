@@ -37,8 +37,8 @@ export async function runsOverview() {
       ORDER BY health = 'failing' DESC, next_fetch_at LIMIT 60`,
     sql<{ status: string; n: number }[]>`SELECT status, count(*)::int AS n FROM receipts WHERE created_at > now() - interval '7 days' GROUP BY 1`,
     sql`
-      SELECT id, service, model, purpose, subject, status, attempts, left(error, 240) AS error, created_at, updated_at FROM receipts
-      WHERE status = 'unknown' OR (status = 'failed' AND updated_at > now() - interval '3 days') OR (status = 'pending' AND updated_at < now() - interval '15 minutes')
+      SELECT id, service, model, purpose, subject, status, attempts, left(error, 240) AS error, created_at, updated_at, updated_at::text AS version FROM receipts
+      WHERE (status = 'unknown' AND abandoned_at IS NULL) OR (status = 'failed' AND updated_at > now() - interval '3 days') OR (status = 'pending' AND updated_at < now() - interval '15 minutes')
       ORDER BY status = 'unknown' DESC, updated_at DESC LIMIT 40`,
     sql`
       SELECT id, target_key, subject_kind, subject_id, status, attempts, left(response, 240) AS response, created_at, updated_at FROM deliveries
@@ -93,7 +93,7 @@ const GROUP_STEPS = new Set(["group_article", "group_review", "group_signal"]);
  */
 async function release(id: number, error: string, actor: string, note: string, billed: boolean | null) {
   const [before] = await sql<{ subject: string | null; purpose: string }[]>`
-    UPDATE receipts SET status = 'failed', error = ${error}, updated_at = now() WHERE id = ${id} AND status = 'unknown' RETURNING subject, purpose`;
+    UPDATE receipts SET status = 'failed', error = ${error}, updated_at = now() WHERE id = ${id} AND status = 'unknown' AND abandoned_at IS NULL RETURNING subject, purpose`;
   if (!before) return null;
   await sql`UPDATE receipt_attempts SET status = 'failed', error = ${error} WHERE receipt_id = ${id} AND status = 'unknown'`;
   const article = ARTICLE_STEPS.has(before.purpose) ? /^article:([^@:#]+)/.exec(before.subject ?? "")?.[1] : undefined;
@@ -117,12 +117,38 @@ async function release(id: number, error: string, actor: string, note: string, b
   return { id, status: "failed", subject: before.subject, purpose: before.purpose, requeued };
 }
 
+/** Close the follow-up without asserting a billing outcome or unlocking the logical request. */
+export async function abandonReceipt(id: number, input: { note: string; version: string }, actor: string) {
+  if (typeof input?.note !== "string" || !input.note.trim() || typeof input.version !== "string" || !input.version) {
+    throw new Conflict("请填写放弃原因并确认回执版本");
+  }
+  return sql.begin(async (tx) => {
+    const [receipt] = await tx`UPDATE receipts SET abandoned_at = now(), updated_at = now()
+      WHERE id = ${id} AND status = 'unknown' AND abandoned_at IS NULL AND updated_at::text = ${input.version}
+      RETURNING subject, purpose, attempts`;
+    if (!receipt) throw new Conflict("回执已变更或已处理，请刷新后重试");
+    const articleId = ARTICLE_STEPS.has(receipt.purpose) && /^article:([^@:#]+)/.exec(receipt.subject ?? "")?.[1];
+    let skipped = false;
+    if (articleId) {
+      const result = await tx`UPDATE articles SET processing_state = 'skipped', processing_retry_at = NULL,
+        processing_queued_at = NULL, processing_error = ${`receipt ${id} abandoned`}
+        WHERE id = ${articleId} AND processing_state = 'failed' AND processing_error = ${`receipt ${id} outcome unknown`}`;
+      skipped = result.count === 1;
+    }
+    await tx`INSERT INTO audit_log (actor, action, subject, reason, before, after)
+      VALUES (${actor}, 'receipt.abandon', ${`receipt:${id}`}, ${input.note.trim()},
+        ${tx.json({ status: "unknown", attempts: receipt.attempts })},
+        ${tx.json({ abandoned: true, billed: null, requeued: false, skipped })})`;
+    return { id, abandoned: true, skipped };
+  });
+}
+
 /** Admin, after checking the provider's console: records whether it was billed and releases it. */
 export async function releaseReceipt(id: number, input: { billed: boolean; note: string }, actor: string) {
   if (!input.note?.trim()) throw new Error("note is required");
-  const [row] = await sql<{ status: string }[]>`SELECT status FROM receipts WHERE id = ${id}`;
+  const [row] = await sql<{ status: string; abandoned_at: Date | null }[]>`SELECT status, abandoned_at FROM receipts WHERE id = ${id}`;
   if (!row) return null;
-  if (row.status !== "unknown") throw new Conflict("只有结果未知的回执需要人工核对");
+  if (row.abandoned_at || row.status !== "unknown") throw new Conflict("只有结果未知的回执需要人工核对");
   const error = `人工核对：${input.billed ? "供应商已计费但结果未取回" : "供应商未计费"}。${input.note}`;
   return release(id, error, actor, input.note, input.billed);
 }
@@ -138,7 +164,7 @@ const AUTO_RELEASE_NOTE = "自动放行：结果未知超过 30 分钟，未核�
 export async function autoReleaseUnknownReceipts(now = Date.now()) {
   const rows = await sql<{ id: number }[]>`
     SELECT r.id FROM receipts r
-    WHERE r.status = 'unknown' AND r.updated_at < ${new Date(now - AUTO_RELEASE_AFTER_MS)}
+    WHERE r.status = 'unknown' AND r.abandoned_at IS NULL AND r.updated_at < ${new Date(now - AUTO_RELEASE_AFTER_MS)}
       AND NOT EXISTS (SELECT 1 FROM receipt_attempts a WHERE a.receipt_id = r.id AND a.error LIKE ${AUTO_RELEASE_NOTE + "%"})
     ORDER BY r.id LIMIT 200`;
   let released = 0;
@@ -172,10 +198,15 @@ export async function resolveDelivery(id: number, input: { outcome: "sent" | "dr
     if (!changed.count) throw new Conflict("这条投递已被其他操作处理，请刷新后重试");
     status = "sent";
   } else if (input.outcome === "drop") {
-    const changed = await sql`UPDATE deliveries SET status = 'failed', response = ${`人工放弃：${input.note}`}, updated_at = now()
-      WHERE id = ${id} AND status IN ('unknown', 'failed') AND updated_at::text = ${before.version}`;
-    if (!changed.count) throw new Conflict("这条投递已被其他操作处理，请刷新后重试");
-    status = "failed";
+    return sql.begin(async (tx) => {
+      const changed = await tx`UPDATE deliveries SET status = 'skipped', updated_at = now()
+        WHERE id = ${id} AND status IN ('unknown', 'failed') AND updated_at::text = ${before.version}`;
+      if (!changed.count) throw new Conflict("这条投递已被其他操作处理，请刷新后重试");
+      await tx`INSERT INTO audit_log (actor, action, subject, reason, before, after)
+        VALUES (${actor}, 'delivery.drop', ${`delivery:${id}`}, ${input.note},
+          ${tx.json({ status: before.status })}, ${tx.json({ status: "skipped" })})`;
+      return { id, status: "skipped" };
+    });
   } else {
     const { resendDelivery } = await import("../notify/deliver.ts");
     status = (await resendDelivery(id, before.version)).status;

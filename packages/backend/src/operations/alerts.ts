@@ -155,11 +155,11 @@ export async function collectFindings(now = Date.now()): Promise<Finding[]> {
 
   // ---- Follow-ups for the daily digest ------------------------------------------------------------
   const [r] = await sql<{ receipts: number; services: string | null; deliveries: number }[]>`
-    SELECT (SELECT count(*)::int FROM receipts WHERE status = 'unknown') AS receipts,
-           (SELECT string_agg(DISTINCT service || '/' || purpose, '、') FROM receipts WHERE status = 'unknown') AS services,
+    SELECT (SELECT count(*)::int FROM receipts WHERE status = 'unknown' AND abandoned_at IS NULL) AS receipts,
+           (SELECT string_agg(DISTINCT service || '/' || purpose, '、') FROM receipts WHERE status = 'unknown' AND abandoned_at IS NULL) AS services,
            (SELECT count(*)::int FROM deliveries WHERE status = 'unknown') AS deliveries`;
   if (r!.receipts > 0) {
-    out.push({ key: "receipts.unknown", level: "digest", title: `${r!.receipts} 个付费请求自动重试过一次，结果仍未知`, detail: `${r!.services}；后台“运行”页核对后放行` });
+    out.push({ key: "receipts.unknown", level: "digest", title: `${r!.receipts} 个付费请求结果未知`, detail: `${r!.services}；后台“运行”页核对后放行或人工放弃` });
   }
   if (r!.deliveries > 0) out.push({ key: "deliveries.unknown", level: "digest", title: `${r!.deliveries} 条飞书内容群推送不确定是否送达`, detail: "后台“运行”页核对群里有没有，再标记或重发" });
 

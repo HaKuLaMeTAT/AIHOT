@@ -194,3 +194,12 @@ test("disabled pushes and missing credentials leave the retry available without 
   assert.deepEqual(await state(id), before);
   assert.equal(requests.filter((n) => n === id).length, 0);
 });
+
+test("giving up closes the delivery without a fresh failure or another send", async () => {
+  const id = await delivery();
+  assert.equal((await resolve(id, "drop")).statusCode, 200);
+  assert.equal((await state(id)).status, "skipped");
+  assert.equal((await resolve(id, "resend")).statusCode, 409);
+  const rows = await sql`SELECT reason FROM audit_log WHERE subject=${`delivery:${id}`} AND action='delivery.drop'`;
+  assert.equal(rows.length, 1);
+});

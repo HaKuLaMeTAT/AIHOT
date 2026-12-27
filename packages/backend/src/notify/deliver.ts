@@ -157,7 +157,10 @@ export function compactSentDeliveryPayloads(before: Date): Promise<number> {
     UPDATE deliveries SET payload = '{"_archived":true}'::jsonb WHERE id IN (
       SELECT d.id FROM deliveries d JOIN notify_targets t ON t.key = d.target_key
       WHERE d.status IN ('sent', 'skipped') AND greatest(coalesce(d.sent_at, d.updated_at), d.updated_at) < ${before}
-        AND (t.kind <> 'wechat_template' OR d.status = 'skipped' OR d.wechat_delivery_status = 'success')
+        AND (t.kind <> 'wechat_template' OR d.wechat_delivery_status = 'success'
+          OR (d.status = 'skipped' AND NOT EXISTS (
+            SELECT 1 FROM audit_log l WHERE l.subject = 'delivery:' || d.id AND l.action = 'delivery.drop'
+          )))
         AND d.payload IS NOT NULL AND NOT (d.payload @> '{"_archived":true}'::jsonb)
       LIMIT ${limit} FOR UPDATE OF d SKIP LOCKED)`);
 }
